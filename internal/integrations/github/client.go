@@ -128,6 +128,38 @@ func (c *Client) ListComments(ctx context.Context, org, repo string, number int,
 	return comments, resp, nil
 }
 
+// GetPullRequest fetches pull request details.
+func (c *Client) GetPullRequest(ctx context.Context, org, repo string, number int) (*github.PullRequest, error) {
+	pr, _, err := c.client.PullRequests.Get(ctx, org, repo, number)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch pull request: %w", err)
+	}
+	return pr, nil
+}
+
+// ListPullRequests fetches a list of pull requests from the repository.
+func (c *Client) ListPullRequests(ctx context.Context, org, repo string, opts *github.PullRequestListOptions) ([]*github.PullRequest, *github.Response, error) {
+	if opts == nil {
+		opts = &github.PullRequestListOptions{
+			State: "all",
+		}
+	}
+	prs, resp, err := c.client.PullRequests.List(ctx, org, repo, opts)
+	if err != nil {
+		return nil, resp, fmt.Errorf("failed to list pull requests for %s/%s: %w", org, repo, err)
+	}
+	return prs, resp, nil
+}
+
+// ListPullRequestComments fetches review comments for a specific pull request.
+func (c *Client) ListPullRequestComments(ctx context.Context, org, repo string, number int, opts *github.PullRequestListCommentsOptions) ([]*github.PullRequestComment, *github.Response, error) {
+	comments, resp, err := c.client.PullRequests.ListComments(ctx, org, repo, number, opts)
+	if err != nil {
+		return nil, resp, fmt.Errorf("failed to list PR comments for #%d in %s/%s: %w", number, org, repo, err)
+	}
+	return comments, resp, nil
+}
+
 // GetFileContent fetches the raw content of a file from a repository.
 // ref can be a branch, tag, or commit SHA. If empty, the default branch is used.
 func (c *Client) GetFileContent(ctx context.Context, org, repo, path, ref string) ([]byte, error) {

@@ -25,11 +25,12 @@ import (
 )
 
 var (
-	indexRepo    string
-	indexSince   string // Can be a timestamp (ISO8601) or issue number (int)
-	indexWorkers int
-	indexToken   string
-	indexDryRun  bool
+	indexRepo       string
+	indexSince      string // Can be a timestamp (ISO8601) or issue number (int)
+	indexWorkers    int
+	indexToken      string
+	indexDryRun     bool
+	indexIncludePRs bool
 )
 
 type Checkpoint struct {
@@ -57,6 +58,7 @@ func init() {
 	indexCmd.Flags().IntVar(&indexWorkers, "workers", 5, "Number of concurrent workers")
 	indexCmd.Flags().StringVar(&indexToken, "token", "", "GitHub token (optional, defaults to GITHUB_TOKEN env var)")
 	indexCmd.Flags().BoolVar(&indexDryRun, "dry-run", false, "Simulate indexing without writing to DB")
+	indexCmd.Flags().BoolVar(&indexIncludePRs, "include-prs", false, "Also index pull requests")
 
 	if err := indexCmd.MarkFlagRequired("repo"); err != nil {
 		log.Fatalf("Failed to mark repo flag as required: %v", err)
@@ -128,6 +130,7 @@ func runIndex(cmd *cobra.Command, args []string) {
 	// Job channel
 	type Job struct {
 		Issue *github.Issue
+		IsPR  bool
 	}
 	jobs := make(chan Job, indexWorkers)
 	var wg sync.WaitGroup
@@ -138,7 +141,11 @@ func runIndex(cmd *cobra.Command, args []string) {
 		go func(id int) {
 			defer wg.Done()
 			for job := range jobs {
-				processIssue(ctx, id, job.Issue, ghClient, geminiClient, qdrantClient, splitter, cfg.Qdrant.Collection, org, repoName, indexDryRun)
+				if job.IsPR {
+					processPullRequest(ctx, id, job.Issue, ghClient, geminiClient, qdrantClient, splitter, cfg.Qdrant.Collection, org, repoName, indexDryRun)
+				} else {
+					processIssue(ctx, id, job.Issue, ghClient, geminiClient, qdrantClient, splitter, cfg.Qdrant.Collection, org, repoName, indexDryRun)
+				}
 			}
 		}(i)
 	}
@@ -176,9 +183,12 @@ func runIndex(cmd *cobra.Command, args []string) {
 
 		for _, issue := range issues {
 			if issue.IsPullRequest() {
-				continue // Skip PRs
+				if indexIncludePRs {
+					jobs <- Job{Issue: issue, IsPR: true}
+				}
+				continue
 			}
-			jobs <- Job{Issue: issue}
+			jobs <- Job{Issue: issue, IsPR: false}
 		}
 
 		if resp.NextPage == 0 {
@@ -276,5 +286,162 @@ func processIssue(ctx context.Context, workerID int, issue *github.Issue, gh *si
 		log.Printf("[Worker %d] Error upserting #%d: %v", workerID, issue.GetNumber(), err)
 	} else {
 		log.Printf("[Worker %d] Indexed #%d", workerID, issue.GetNumber())
+	}
+}
+
+func processPullRequest(ctx context.Context, workerID int, issue *github.Issue, gh *similiGithub.Client, em *gemini.Embedder, qd *qdrant.Client, splitter *text.RecursiveCharacterSplitter, collection, org, repo string, dryRun bool) {
+	prNumber := issue.GetNumber()
+
+	// 1. Fetch full PR details
+	pr, err := gh.GetPullRequest(ctx, org, repo, prNumber)
+	if err != nil {
+		log.Printf("[Worker %d] Error fetching PR #%d: %v", workerID, prNumber, err)
+		return
+	}
+
+	// 2. Fetch issue comments (general discussion)
+	var allIssueComments []*github.IssueComment
+	page := 1
+	for {
+		comments, resp, err := gh.ListComments(ctx, org, repo, prNumber, &github.IssueListCommentsOptions{
+			ListOptions: github.ListOptions{PerPage: 100, Page: page},
+		})
+		if err != nil {
+			log.Printf("[Worker %d] Error fetching issue comments for PR #%d: %v", workerID, prNumber, err)
+			break
+		}
+		allIssueComments = append(allIssueComments, comments...)
+		if resp == nil || resp.NextPage == 0 {
+			break
+		}
+		page = resp.NextPage
+	}
+
+	// 3. Fetch review comments (code-level discussion)
+	var allReviewComments []*github.PullRequestComment
+	page = 1
+	for {
+		comments, resp, err := gh.ListPullRequestComments(ctx, org, repo, prNumber, &github.PullRequestListCommentsOptions{
+			ListOptions: github.ListOptions{PerPage: 100, Page: page},
+		})
+		if err != nil {
+			log.Printf("[Worker %d] Error fetching review comments for PR #%d: %v", workerID, prNumber, err)
+			break
+		}
+		allReviewComments = append(allReviewComments, comments...)
+		if resp == nil || resp.NextPage == 0 {
+			break
+		}
+		page = resp.NextPage
+	}
+
+	// 4. Aggregate Text
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Pull Request: %s\n\n", pr.GetTitle()))
+
+	// Add branch info
+	if pr.Base != nil && pr.Head != nil {
+		sb.WriteString(fmt.Sprintf("Branches: %s <- %s\n\n", pr.Base.GetRef(), pr.Head.GetRef()))
+	}
+
+	prBody := strings.TrimSpace(pr.GetBody())
+	if prBody != "" {
+		sb.WriteString(fmt.Sprintf("Description: %s\n\n", prBody))
+	}
+
+	// Add diff stats
+	sb.WriteString(fmt.Sprintf("Changes: +%d/-%d lines in %d files\n\n",
+		pr.GetAdditions(), pr.GetDeletions(), pr.GetChangedFiles()))
+
+	// Issue comments (general discussion)
+	if len(allIssueComments) > 0 {
+		sb.WriteString("Discussion:\n")
+		for _, c := range allIssueComments {
+			commentBody := strings.TrimSpace(c.GetBody())
+			if commentBody == "" {
+				continue
+			}
+			author := "deleted-user"
+			if c.User != nil {
+				author = c.User.GetLogin()
+			}
+			sb.WriteString(fmt.Sprintf("- %s: %s\n", author, commentBody))
+		}
+		sb.WriteString("\n")
+	}
+
+	// Review comments (code-level)
+	if len(allReviewComments) > 0 {
+		sb.WriteString("Code Reviews:\n")
+		for _, c := range allReviewComments {
+			commentBody := strings.TrimSpace(c.GetBody())
+			if commentBody == "" {
+				continue
+			}
+			author := "deleted-user"
+			if c.User != nil {
+				author = c.User.GetLogin()
+			}
+			path := c.GetPath()
+			if path != "" {
+				sb.WriteString(fmt.Sprintf("- [%s] %s: %s\n", path, author, commentBody))
+			} else {
+				sb.WriteString(fmt.Sprintf("- %s: %s\n", author, commentBody))
+			}
+		}
+	}
+
+	fullText := sb.String()
+
+	// 5. Chunk
+	chunks := splitter.SplitText(fullText)
+
+	// 6. Embed
+	embeddings, err := em.EmbedBatch(ctx, chunks)
+	if err != nil {
+		log.Printf("[Worker %d] Error embedding PR #%d: %v", workerID, prNumber, err)
+		return
+	}
+
+	// 7. Upsert
+	if dryRun {
+		log.Printf("[DryRun] Would upsert PR #%d (%d chunks)", prNumber, len(chunks))
+		return
+	}
+
+	// Determine state
+	state := pr.GetState()
+	if pr.GetMerged() {
+		state = "merged"
+	}
+
+	points := make([]*qdrant.Point, len(chunks))
+	for i, chunk := range chunks {
+		points[i] = &qdrant.Point{
+			ID:     uuid.New().String(),
+			Vector: embeddings[i],
+			Payload: map[string]interface{}{
+				"org":           org,
+				"repo":          repo,
+				"issue_number":  prNumber, // Keep same field for compatibility
+				"pr_number":     prNumber,
+				"text":          chunk,
+				"url":           pr.GetHTMLURL(),
+				"type":          "pull_request",
+				"state":         state,
+				"base_branch":   pr.Base.GetRef(),
+				"head_branch":   pr.Head.GetRef(),
+				"additions":     pr.GetAdditions(),
+				"deletions":     pr.GetDeletions(),
+				"changed_files": pr.GetChangedFiles(),
+			},
+		}
+	}
+
+	err = qd.Upsert(ctx, collection, points)
+	if err != nil {
+		log.Printf("[Worker %d] Error upserting PR #%d: %v", workerID, prNumber, err)
+	} else {
+		log.Printf("[Worker %d] Indexed PR #%d (%s)", workerID, prNumber, state)
 	}
 }
