@@ -37,6 +37,9 @@ type VectorStore interface {
 	// Search finds the nearest neighbors for a given vector.
 	Search(ctx context.Context, collectionName string, vector []float32, limit int, threshold float64) ([]*SearchResult, error)
 
+	// SearchWithFilter finds the nearest neighbors with payload filtering.
+	SearchWithFilter(ctx context.Context, collectionName string, vector []float32, limit int, threshold float64, filter map[string]interface{}) ([]*SearchResult, error)
+
 	// Delete removes a point by ID.
 	Delete(ctx context.Context, collectionName string, id string) error
 

@@ -220,6 +220,80 @@ func (c *Client) Search(ctx context.Context, collectionName string, vector []flo
 	return results, nil
 }
 
+// SearchWithFilter finds the nearest neighbors with payload filtering.
+func (c *Client) SearchWithFilter(ctx context.Context, collectionName string, vector []float32, limit int, threshold float64, filter map[string]interface{}) ([]*SearchResult, error) {
+	authCtx, cancel := c.ctxWithAuth(ctx)
+	defer cancel()
+
+	scoreThreshold := float32(threshold)
+
+	// Build filter conditions
+	var conditions []*pb.Condition
+	for key, value := range filter {
+		match := &pb.Match{}
+		switch v := value.(type) {
+		case string:
+			match.MatchValue = &pb.Match_Keyword{Keyword: v}
+		case int:
+			match.MatchValue = &pb.Match_Integer{Integer: int64(v)}
+		case int64:
+			match.MatchValue = &pb.Match_Integer{Integer: v}
+		case bool:
+			match.MatchValue = &pb.Match_Boolean{Boolean: v}
+		default:
+			match.MatchValue = &pb.Match_Keyword{Keyword: fmt.Sprintf("%v", v)}
+		}
+
+		conditions = append(conditions, &pb.Condition{
+			ConditionOneOf: &pb.Condition_Field{
+				Field: &pb.FieldCondition{
+					Key:   key,
+					Match: match,
+				},
+			},
+		})
+	}
+
+	searchFilter := &pb.Filter{
+		Must: conditions,
+	}
+
+	resp, err := c.points.Search(authCtx, &pb.SearchPoints{
+		CollectionName: collectionName,
+		Vector:         vector,
+		Limit:          uint64(limit),
+		ScoreThreshold: &scoreThreshold,
+		WithPayload:    &pb.WithPayloadSelector{SelectorOptions: &pb.WithPayloadSelector_Enable{Enable: true}},
+		Filter:         searchFilter,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to search with filter: %w", err)
+	}
+
+	results := make([]*SearchResult, len(resp.Result))
+	for i, hit := range resp.Result {
+		payload := make(map[string]interface{})
+		for k, v := range hit.Payload {
+			payload[k] = fromQdrantValue(v)
+		}
+
+		id := ""
+		if hit.Id.GetUuid() != "" {
+			id = hit.Id.GetUuid()
+		} else {
+			id = fmt.Sprintf("%d", hit.Id.GetNum())
+		}
+
+		results[i] = &SearchResult{
+			ID:      id,
+			Score:   hit.Score,
+			Payload: payload,
+		}
+	}
+
+	return results, nil
+}
+
 // Delete removes a point by ID.
 func (c *Client) Delete(ctx context.Context, collectionName string, id string) error {
 	authCtx, cancel := c.ctxWithAuth(ctx)

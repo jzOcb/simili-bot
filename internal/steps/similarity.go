@@ -35,7 +35,7 @@ func (s *SimilaritySearch) Name() string {
 	return "similarity_search"
 }
 
-// Run searches for similar issues.
+// Run searches for similar issues or PRs.
 func (s *SimilaritySearch) Run(ctx *pipeline.Context) error {
 	// Skip if transfer is detected (duplicate detection not needed)
 	if skip, ok := ctx.Metadata["skip_duplicate_detection"].(bool); ok && skip {
@@ -56,7 +56,12 @@ func (s *SimilaritySearch) Run(ctx *pipeline.Context) error {
 		return nil
 	}
 
-	// Create content for embedding
+	// Handle PR search
+	if ctx.IsPullRequest() {
+		return s.searchSimilarPRs(ctx, collectionName, threshold, limit)
+	}
+
+	// Create content for embedding (issues)
 	content := fmt.Sprintf("%s\n\n%s", ctx.Issue.Title, ctx.Issue.Body)
 
 	// Generate embedding
@@ -145,6 +150,117 @@ func (s *SimilaritySearch) Run(ctx *pipeline.Context) error {
 	ctx.Result.SimilarFound = foundIssues
 
 	log.Printf("[similarity_search] Found %d similar issues for #%d", len(foundIssues), ctx.Issue.Number)
+
+	return nil
+}
+
+// searchSimilarPRs searches for similar pull requests.
+func (s *SimilaritySearch) searchSimilarPRs(ctx *pipeline.Context, collectionName string, threshold float64, limit int) error {
+	pr := ctx.PullRequest
+
+	// Create content for embedding - include branch info for better matching
+	content := fmt.Sprintf("Pull Request: %s\n\nBranches: %s <- %s\n\n%s",
+		pr.Title, pr.BaseBranch, pr.HeadBranch, pr.Body)
+
+	// Generate embedding
+	embedding, err := s.embedder.Embed(ctx.Ctx, content)
+	if err != nil {
+		return fmt.Errorf("failed to generate embedding for PR: %w", err)
+	}
+
+	// Search in Qdrant with filter for PRs only
+	filter := map[string]interface{}{
+		"type": "pull_request",
+	}
+	results, err := s.store.SearchWithFilter(ctx.Ctx, collectionName, embedding, limit, threshold, filter)
+	if err != nil {
+		// Fall back to unfiltered search if filter not supported
+		log.Printf("[similarity_search] Filtered search failed, falling back to unfiltered: %v", err)
+		results, err = s.store.Search(ctx.Ctx, collectionName, embedding, limit, threshold)
+		if err != nil {
+			return fmt.Errorf("failed to search for similar PRs: %w", err)
+		}
+	}
+
+	foundPRs := make([]pipeline.SimilarPR, 0, len(results))
+	for _, res := range results {
+		// Skip non-PR results if we did unfiltered search
+		resType, _ := res.Payload["type"].(string)
+		if resType != "pull_request" {
+			continue
+		}
+
+		// Extract PR number
+		var number int
+		numFound := false
+
+		for _, key := range []string{"pr_number", "issue_number", "number"} {
+			if val, ok := res.Payload[key]; ok {
+				switch v := val.(type) {
+				case float64:
+					number = int(v)
+					numFound = true
+				case int64:
+					number = int(v)
+					numFound = true
+				case int:
+					number = v
+					numFound = true
+				}
+			}
+			if numFound {
+				break
+			}
+		}
+
+		if !numFound {
+			log.Printf("[similarity_search] WARNING: No valid PR number in payload, skipping result")
+			continue
+		}
+
+		// Filter out the current PR itself
+		resRepo, _ := res.Payload["repo"].(string)
+		if number == pr.Number && resRepo == pr.Repo {
+			continue
+		}
+
+		// Extract fields
+		title, _ := res.Payload["title"].(string)
+		fullText, _ := res.Payload["text"].(string)
+
+		if title == "" {
+			if strings.HasPrefix(fullText, "Pull Request: ") {
+				lines := strings.SplitN(fullText, "\n", 2)
+				title = strings.TrimPrefix(lines[0], "Pull Request: ")
+			} else {
+				title = "Similar PR"
+			}
+		}
+
+		url, _ := res.Payload["url"].(string)
+		state, _ := res.Payload["state"].(string)
+		if state == "" {
+			state = "open"
+		}
+		baseBranch, _ := res.Payload["base_branch"].(string)
+		headBranch, _ := res.Payload["head_branch"].(string)
+
+		similarPR := pipeline.SimilarPR{
+			Number:     number,
+			Title:      title,
+			Body:       fullText,
+			URL:        url,
+			State:      state,
+			Similarity: float64(res.Score),
+			BaseBranch: baseBranch,
+			HeadBranch: headBranch,
+		}
+		foundPRs = append(foundPRs, similarPR)
+	}
+
+	ctx.SimilarPRs = foundPRs
+
+	log.Printf("[similarity_search] Found %d similar PRs for PR #%d", len(foundPRs), pr.Number)
 
 	return nil
 }
