@@ -49,6 +49,34 @@ type Issue struct {
 	CommentAuthor string
 }
 
+// PullRequest represents a GitHub pull request being processed.
+type PullRequest struct {
+	Org           string
+	Repo          string
+	Number        int
+	Title         string
+	Body          string
+	State         string // "open", "closed", or "merged"
+	Labels        []string
+	Author        string
+	URL           string
+	CreatedAt     time.Time
+	EventType     string // "pull_request" or "pull_request_review_comment"
+	EventAction   string // "opened", "edited", "closed", "synchronize", etc.
+	CommentBody   string
+	CommentAuthor string
+
+	// PR-specific fields
+	BaseBranch    string // Target branch (e.g., "main")
+	HeadBranch    string // Source branch (e.g., "feature/foo")
+	HeadSHA       string // Latest commit SHA
+	IsDraft       bool
+	Mergeable     bool
+	Additions     int // Lines added
+	Deletions     int // Lines deleted
+	ChangedFiles  int // Number of files changed
+}
+
 // Result holds the accumulated results from pipeline execution.
 type Result struct {
 	IssueNumber     int
@@ -88,13 +116,28 @@ type SimilarIssue struct {
 	State      string
 }
 
+// SimilarPR represents a pull request found to be similar.
+type SimilarPR struct {
+	Number     int
+	Title      string
+	Body       string
+	URL        string
+	Similarity float64
+	State      string // "open", "closed", or "merged"
+	BaseBranch string
+	HeadBranch string
+}
+
 // Context carries data through the pipeline steps.
 type Context struct {
 	// Ctx is the Go context for cancellation and timeouts.
 	Ctx context.Context
 
-	// Issue is the issue being processed.
+	// Issue is the issue being processed (nil if processing a PR).
 	Issue *Issue
+
+	// PullRequest is the PR being processed (nil if processing an issue).
+	PullRequest *PullRequest
 
 	// Config is the loaded configuration.
 	Config *config.Config
@@ -104,6 +147,9 @@ type Context struct {
 
 	// SimilarIssues holds similar issues found by the similarity step.
 	SimilarIssues []SimilarIssue
+
+	// SimilarPRs holds similar PRs found by the similarity step.
+	SimilarPRs []SimilarPR
 
 	// TransferTarget is the target repo if a transfer is determined.
 	TransferTarget string
@@ -121,6 +167,82 @@ func NewContext(ctx context.Context, issue *Issue, cfg *config.Config) *Context 
 		Result:   &Result{IssueNumber: issue.Number},
 		Metadata: make(map[string]interface{}),
 	}
+}
+
+// NewPRContext creates a new pipeline context for a pull request.
+func NewPRContext(ctx context.Context, pr *PullRequest, cfg *config.Config) *Context {
+	return &Context{
+		Ctx:         ctx,
+		PullRequest: pr,
+		Config:      cfg,
+		Result:      &Result{IssueNumber: pr.Number}, // PRs use the same number space
+		Metadata:    make(map[string]interface{}),
+	}
+}
+
+// IsPullRequest returns true if the context is processing a PR.
+func (c *Context) IsPullRequest() bool {
+	return c.PullRequest != nil
+}
+
+// IsIssue returns true if the context is processing an issue.
+func (c *Context) IsIssue() bool {
+	return c.Issue != nil
+}
+
+// GetNumber returns the issue or PR number.
+func (c *Context) GetNumber() int {
+	if c.PullRequest != nil {
+		return c.PullRequest.Number
+	}
+	if c.Issue != nil {
+		return c.Issue.Number
+	}
+	return 0
+}
+
+// GetTitle returns the issue or PR title.
+func (c *Context) GetTitle() string {
+	if c.PullRequest != nil {
+		return c.PullRequest.Title
+	}
+	if c.Issue != nil {
+		return c.Issue.Title
+	}
+	return ""
+}
+
+// GetBody returns the issue or PR body.
+func (c *Context) GetBody() string {
+	if c.PullRequest != nil {
+		return c.PullRequest.Body
+	}
+	if c.Issue != nil {
+		return c.Issue.Body
+	}
+	return ""
+}
+
+// GetOrg returns the org for the issue or PR.
+func (c *Context) GetOrg() string {
+	if c.PullRequest != nil {
+		return c.PullRequest.Org
+	}
+	if c.Issue != nil {
+		return c.Issue.Org
+	}
+	return ""
+}
+
+// GetRepo returns the repo for the issue or PR.
+func (c *Context) GetRepo() string {
+	if c.PullRequest != nil {
+		return c.PullRequest.Repo
+	}
+	if c.Issue != nil {
+		return c.Issue.Repo
+	}
+	return ""
 }
 
 // Pipeline executes a sequence of steps.
