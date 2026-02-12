@@ -7,6 +7,7 @@
 package steps
 
 import (
+	"fmt"
 	"log"
 
 	"github.com/similigh/simili-bot/internal/core/pipeline"
@@ -30,12 +31,17 @@ func (s *Triage) Name() string {
 	return "triage"
 }
 
-// Run analyzes the issue for label suggestions.
+// Run analyzes the issue or PR for label suggestions.
 // Quality assessment is now handled by the quality_checker step.
 func (s *Triage) Run(ctx *pipeline.Context) error {
 	if s.llm == nil {
 		log.Printf("[triage] WARNING: No LLM client configured, skipping triage")
 		return nil
+	}
+
+	// Handle PR triage
+	if ctx.IsPullRequest() {
+		return s.triagePR(ctx)
 	}
 
 	log.Printf("[triage] Analyzing issue #%d for labels", ctx.Issue.Number)
@@ -56,6 +62,43 @@ func (s *Triage) Run(ctx *pipeline.Context) error {
 
 	ctx.Result.SuggestedLabels = result.SuggestedLabels
 	log.Printf("[triage] Suggested labels: %v", result.SuggestedLabels)
+
+	return nil
+}
+
+// triagePR analyzes a pull request for label suggestions.
+func (s *Triage) triagePR(ctx *pipeline.Context) error {
+	pr := ctx.PullRequest
+
+	log.Printf("[triage] Analyzing PR #%d for labels", pr.Number)
+
+	// Build PR-specific input with additional context
+	prContext := ""
+	if pr.BaseBranch != "" && pr.HeadBranch != "" {
+		prContext = fmt.Sprintf("\nBranches: %s <- %s", pr.BaseBranch, pr.HeadBranch)
+	}
+	if pr.ChangedFiles > 0 {
+		prContext += fmt.Sprintf("\nChanges: +%d/-%d lines in %d files", pr.Additions, pr.Deletions, pr.ChangedFiles)
+	}
+	if pr.IsDraft {
+		prContext += "\nStatus: Draft PR"
+	}
+
+	input := &gemini.IssueInput{
+		Title:  pr.Title,
+		Body:   pr.Body + prContext,
+		Author: pr.Author,
+		Labels: pr.Labels,
+	}
+
+	result, err := s.llm.AnalyzeIssue(ctx.Ctx, input)
+	if err != nil {
+		log.Printf("[triage] Failed to analyze PR: %v (non-blocking)", err)
+		return nil // Graceful degradation
+	}
+
+	ctx.Result.SuggestedLabels = result.SuggestedLabels
+	log.Printf("[triage] Suggested labels for PR: %v", result.SuggestedLabels)
 
 	return nil
 }
