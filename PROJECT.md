@@ -14,8 +14,8 @@ https://x.com/steipete/status/2022054971165090069
 
 ### Phase 1: 基础 PR 支持
 1. [x] 新增 `PullRequest` struct (pipeline.go) ✅
-2. [ ] 修改 index.go 处理 PR
-3. [ ] 添加 PR embedding 逻辑
+2. [x] 修改 index.go 处理 PR ✅
+3. [x] 添加 PR embedding 逻辑 ✅
 
 ### Phase 2: PR 特定功能
 4. [ ] 相似 PR 检测
