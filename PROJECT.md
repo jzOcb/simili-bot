@@ -19,7 +19,7 @@ https://x.com/steipete/status/2022054971165090069
 
 ### Phase 2: PR 特定功能
 4. [x] 相似 PR 检测 ✅
-5. [ ] PR 自动分类
+5. [x] PR 自动分类 ✅
 6. [x] action.yml 添加 PR event ✅
 
 ### Phase 3: 测试和文档
